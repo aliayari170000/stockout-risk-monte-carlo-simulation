@@ -1,0 +1,897 @@
+---
+title: "Monte Carlo Estimation of Stockout Risk under Normal and Crisis Conditions"
+subtitle: "BA 325 – Business Simulation | Group Project | Dr. Riadh Aloui | Tunis Business School"
+author: "Hiba Chaabouni, Ghada Ben Amira, Mayssa Hammemi, Islem Ayeb, Ali Ayari"
+date: "Submission date: 31 December 2026"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: 2
+    number_sections: true
+    fig_width: 6.5
+    fig_height: 3.6
+fontsize: 11pt
+geometry: margin=2.5cm
+header-includes:
+  - \usepackage{booktabs}
+  - \usepackage{float}
+  - \floatplacement{figure}{H}
+---
+
+```{r setup, include=FALSE}
+# Global chunk options: show all code (required by the assignment),
+# hide package start-up messages, keep figures where they are produced.
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.align = "center", comment = "#>")
+options(scipen = 6)   # avoid scientific notation for moderate numbers
+```
+
+\newpage
+
+# Introduction
+
+Companies hold stock so that customers can be served while new deliveries are on
+their way. Two things are uncertain: **how long the supplier takes to deliver** and
+**how many units customers buy in the meantime**. When demand during the waiting
+time exceeds the units available, the product goes on **backorder**: customers
+order an item that is out of stock and must wait.
+
+This project uses Monte Carlo simulation to answer three business questions:
+
+1. Under normal conditions, what is the probability that a product runs out
+   before its replenishment arrives?
+2. How much does this risk increase in a COVID-style supply chain crisis, with
+   longer delivery times and more volatile demand?
+3. For a well-stocked product, how small is the stockout risk in normal times, and
+   how can we estimate such a rare probability precisely?
+
+The project falls under the **Crisis Modeling & Stress Testing** category of the
+assignment: we compute risk measures (Value-at-Risk and Expected Shortfall) under
+a standard model and under a crisis model, and we borrow the rare-event idea from
+**Reliability Engineering**. Every method comes from the course: random variate
+generation (Lecture 2), Monte Carlo integration and importance sampling
+(Lecture 3), and variance reduction (Lecture 4).
+
+# Problem Formulation and Target Definition
+
+## Data
+
+We use the *Backorder Prediction Dataset* (Kaggle, K. Sheth, CC0 licence), a
+sample of the data from the Kaggle competition *"Predict Product Backorders"*.
+Each row is one product (SKU) observed at a weekly snapshot.
+
+```{r load-data}
+library(readr)   # fast CSV reading
+
+# The file codes missing values as "NA", "Null" or empty cells.
+backorders <- read_csv("../data/BackOrders.csv",
+                       na = c("NA", "Null", ""),
+                       show_col_types = FALSE)
+
+dim(backorders)   # number of products and number of columns
+```
+
+The variables used in this project are:
+
+| Column | Meaning | Role in the model |
+|---|---|---|
+| `national_inv` | Units in stock now | Known: $I_i$ |
+| `in_transit_qty` | Units already ordered and on the way | Known: $Q_i$ |
+| `lead_time` | Supplier transit time (unit not stated; **assumed weeks**) | Random: $L$ |
+| `sales_9_month` | Units sold over the previous 9 months | Used to estimate the demand rate |
+| `went_on_backorder` | Did the product actually go on backorder? | Used only for validation |
+
+## Data cleaning
+
+```{r cleaning}
+n_raw <- nrow(backorders)
+
+# 1. Supplier performance columns code "unknown" as -99: set them to NA.
+#    (They are not used in the simulation, so no rows are removed for them.)
+backorders$perf_6_month_avg[backorders$perf_6_month_avg == -99]   <- NA
+backorders$perf_12_month_avg[backorders$perf_12_month_avg == -99] <- NA
+
+# 2. Keep only products for which the three model inputs are recorded.
+has_inputs <- !is.na(backorders$lead_time) &
+              !is.na(backorders$national_inv) &
+              !is.na(backorders$in_transit_qty)
+
+# Before deleting, check whether the products with a missing lead time
+# behave differently (otherwise deleting them could bias the results).
+missing_check <- table(LeadTimeMissing = is.na(backorders$lead_time),
+                       Backorder = backorders$went_on_backorder)
+missing_check
+round(100 * prop.table(missing_check, margin = 1), 1)   # row percentages
+
+clean <- backorders[has_inputs, ]
+n_after_na <- nrow(clean)
+
+# 3. Remove the isolated spike at exactly 52 weeks (likely a placeholder value).
+n_52 <- sum(clean$lead_time == 52)
+clean <- clean[clean$lead_time != 52, ]
+n_clean <- nrow(clean)
+
+c(raw = n_raw, after_missing = n_after_na, removed_52 = n_52, final = n_clean)
+```
+
+```{r store-missing-rates, include=FALSE}
+rate_missing  <- 100 * prop.table(missing_check, 1)["TRUE", "Yes"]
+rate_recorded <- 100 * prop.table(missing_check, 1)["FALSE", "Yes"]
+```
+
+Products with no recorded lead time went on backorder less often
+(`r round(rate_missing, 1)`% versus `r round(rate_recorded, 1)`%). Because the
+simulation cannot run without a lead time, these products are excluded. This
+may slightly **overstate** the overall stockout risk, and we keep that in mind
+when interpreting the results. Replacing the missing values with an average was
+rejected: it would artificially shrink the variability that Monte Carlo is meant
+to capture. The final dataset contains **`r format(n_clean, big.mark = ",")`
+products**.
+
+**Note on the sample.** In this file, `r round(100*mean(clean$went_on_backorder == "Yes"), 1)`%
+of products went on backorder, whereas in the original competition data the rate
+is below 1%. The sample was therefore built with extra backorder cases. We use the
+data to learn how stock, lead times and demand behave, and we do **not** present
+the sample rate as the real-world backorder rate.
+
+## Random variables and target quantity
+
+For product $i$ we define:
+
+* $I_i$ = units in stock and $Q_i$ = units in transit, both known today;
+  their sum $A_i = I_i + Q_i$ is the quantity available;
+* $L$ = lead time in weeks, **random**;
+* $D$ = customer demand during the lead time, **random**.
+
+A stockout occurs when demand during the lead time exceeds the units available:
+$D > A$. The quantities we estimate are:
+
+$$
+\theta_{\text{normal}} = P\!\left(D_J > A_J\right) \quad \text{and} \quad
+\theta_{\text{crisis}} = P_{\text{crisis}}\!\left(D_J > A_J\right),
+$$
+
+where $J$ is a product chosen at random from the portfolio. $\theta$ is the
+**expected share of products that run out** before replenishment arrives. Written
+as an expectation, $\theta = E[\mathbf{1}(D_J > A_J)]$, so by the Law of Large
+Numbers it can be estimated by a sample average (Lecture 3).
+
+Because a crisis affects **all products at once**, we also study the loss
+distribution of the portfolio stockout share $S$ and report its 95% Value-at-Risk
+and Expected Shortfall:
+
+$$
+\text{VaR}_{95\%}(S) = q_{0.95}(S), \qquad
+\text{ES}_{95\%}(S) = E\left[S \mid S \geq \text{VaR}_{95\%}(S)\right].
+$$
+
+Finally, for one well-stocked product we estimate a **rare-event probability**
+$\theta_{\text{rare}} = P(D > A)$ of order $10^{-6}$, which requires importance
+sampling.
+
+# Simulation Method Design and Justification
+
+## Demand: a Poisson model for each product
+
+Demand is a **count**: a whole number of units, never negative. In the course,
+counts of events in a fixed interval follow a **Poisson** distribution; it is the
+partner of the exponential distribution used for interarrival times in the
+queueing lecture. If customer purchases arrive one at a time at a constant rate,
+the number of units bought during $L$ weeks is
+
+$$
+D \mid L \sim \text{Poisson}(\lambda_i L),
+$$
+
+where $\lambda_i$ is product $i$'s weekly demand rate. We estimate it from the
+average monthly sales over the last 9 months, which smooths out lucky or unlucky
+months, and convert months to weeks (12 months = 52 weeks):
+
+```{r demand-rate}
+clean$lambda_week <- (clean$sales_9_month / 9) * 12 / 52   # units per week
+
+A   <- clean$national_inv + clean$in_transit_qty   # units available, A_i
+L   <- clean$lead_time                            # lead time in weeks, L_i
+mu  <- clean$lambda_week * L                      # expected demand during L
+n_p <- nrow(clean)                                # number of products
+
+summary(clean$lambda_week)
+```
+
+Testing Poisson across products is misleading: the variance of monthly sales
+across products (`r format(round(var(clean$sales_1_month)), big.mark = ",")`) is
+far larger than the mean (`r round(mean(clean$sales_1_month), 1)`), but this only
+shows that products differ from each other. The dataset does not contain a
+week-by-week sales history for each product, so the Poisson assumption **within**
+a product is stated as an assumption. The crisis model relaxes it.
+
+## Lead time: the empirical distribution and the discrete inverse transform
+
+The observed lead times are spiky (peaks at 2, 8 and 12 weeks, which look like
+contractual delivery times) and do not resemble any standard distribution.
+
+```{r leadtime-plot, fig.cap="Empirical lead-time distribution after cleaning."}
+barplot(table(L), col = "steelblue", border = NA,
+        xlab = "Lead time (weeks, assumed)", ylab = "Number of products",
+        main = "Observed lead times")
+```
+
+We therefore sample from the **empirical distribution** with the **discrete
+inverse transform** of Lecture 2: generate $U \sim U(0,1)$ and return the smallest
+value $x_j$ with $F(x_j) \geq U$. The code below implements the method by hand and
+checks that the generated proportions match the data.
+
+```{r inverse-transform}
+set.seed(325)
+
+lt_values <- sort(unique(L))                       # possible lead times x_j
+lt_probs  <- as.numeric(table(L)) / n_p            # p_j
+lt_cdf    <- cumsum(lt_probs)                      # F(x_j)
+
+# Discrete inverse transform: smallest j such that F(x_j) >= U
+U       <- runif(100000)
+L_draws <- lt_values[findInterval(U, lt_cdf, left.open = TRUE) + 1]
+
+# Validation: generated vs observed proportions for the main lead times
+round(rbind(observed  = lt_probs[lt_values %in% c(2, 4, 8, 9, 12)],
+            simulated = prop.table(table(L_draws))[c("2", "4", "8", "9", "12")]), 4)
+```
+
+In the main simulation we go one step further. Instead of sampling lead time,
+demand rate and stock separately, we sample a **product index** $J$ uniformly
+(again a discrete inverse transform with $p_j = 1/n$). This keeps each product's
+own combination of stock, demand rate and lead time, so the dependence between
+the inputs found in the data is preserved, and the lead time $L_J$ still follows
+exactly the empirical distribution above.
+
+## The crisis model: composition and common shocks
+
+The normal model has no extra uncertainty on delivery times and pure Poisson
+demand. The crisis model adds three features observed during the COVID-19 supply
+shock. Their sizes are **scenario assumptions** (a stress scenario is
+hypothetical by design), and Section 4.4 tests how sensitive the results are to
+them.
+
+| Feature | Model | Parameters (moderate crisis) |
+|---|---|---|
+| Longer, uncertain delivery | Lead time $L \times M$, with $M = 1 + E$, $E \sim \text{Gamma}$ | mean delay +75% (shape 2) |
+| Demand surge or collapse (panic buying) | Demand rate $\times\, G$, $G \sim \text{Gamma}$ | mean 1.2, sd 0.38 (shape 10) |
+| More volatile demand per product | Demand rate $\times\, H_i$, $H_i \sim \text{Gamma}(2, 2)$ | mean 1, coefficient of variation 0.71 |
+
+* $M$ and $G$ are **common shocks**: one value per scenario, shared by all
+  products. This creates the correlation between products that makes a crisis
+  systemic.
+* $H_i$ is drawn separately for each product. Drawing a Gamma demand rate and
+  then a Poisson count is the **composition method** of Lecture 2: the result is
+  a Gamma–Poisson mixture, i.e. a Negative Binomial distribution, which is more
+  variable than Poisson.
+
+```{r crisis-parameters}
+crisis <- list(delay_mean = 0.75,   # mean extra delay: +75% lead time
+               delay_shape = 2,     # shape of the Gamma delay
+               g_mean = 1.2,        # mean demand shock
+               g_shape = 10,        # shape of the Gamma demand shock
+               k = 2)               # product-level Gamma shape (overdispersion)
+
+# Draw common shocks (M, G) for one or many crisis scenarios
+draw_shocks <- function(R, par) {
+  M <- 1 + rgamma(R, shape = par$delay_shape, rate = par$delay_shape / par$delay_mean)
+  G <- rgamma(R, shape = par$g_shape, rate = par$g_shape / par$g_mean)
+  list(M = M, G = G)
+}
+```
+
+## Choice of Monte Carlo techniques
+
+| Quantity | Technique (course lecture) | Why |
+|---|---|---|
+| $\theta_{\text{normal}}$ | Crude Monte Carlo (Lect. 3) | Simple, unbiased baseline; an exact benchmark exists for validation |
+| $\theta_{\text{normal}}$ | Conditional MC and stratified sampling (Lect. 4) | $P(D>A \mid J)$ is available in closed form, and products differ strongly in risk |
+| $\theta_{\text{crisis}}$, VaR, ES | Simulation of common shocks + conditional MC | No closed form once delays, demand shocks and overdispersion are combined |
+| $\theta_{\text{rare}}$ | Importance sampling (Lect. 3–4) | Crude MC almost never observes the event (decision guide: "rare-event simulation") |
+
+**Why not MCMC (Lecture 5)?** MCMC is useful when we cannot draw independent
+samples from the target, typically a Bayesian posterior. Here every input can be
+drawn directly and independently, so ordinary Monte Carlo is simpler and its
+draws are not autocorrelated.
+
+**Why a closed-form benchmark exists for the normal model.** Given a product $j$,
+$P(D > A_j \mid J=j) = 1 - F_{\text{Pois}}(A_j;\ \lambda_j L_j)$, so
+$\theta_{\text{normal}}$ equals the average of these probabilities over products.
+As in the course examples ($M/M/1$ queue, $P(D > 650)$), this exact value lets us
+**validate** the simulation before applying it to the crisis model, which has no
+exact answer.
+
+```{r exact-benchmark}
+# Exact probability of stockout for each product (Poisson tail).
+# ppois(A, mu) = P(D <= A); for A < 0 it returns 0, so the stockout is certain.
+theta_i      <- 1 - ppois(A, mu)
+theta_exact  <- mean(theta_i)
+theta_exact
+```
+
+# Implementation and Execution
+
+## Crude Monte Carlo for $\theta_{\text{normal}}$
+
+Algorithm: (1) draw a product $J$; (2) draw $D \sim \text{Poisson}(\lambda_J L_J)$;
+(3) record $X = \mathbf{1}(D > A_J)$; (4) repeat $N$ times and average.
+
+```{r crude-mc}
+set.seed(325)
+N <- 100000
+
+J <- sample.int(n_p, N, replace = TRUE)    # step 1: random products
+D <- rpois(N, lambda = mu[J])              # step 2: demand during the lead time
+X <- as.numeric(D > A[J])                  # step 3: stockout indicator
+
+theta_crude <- mean(X)                                  # estimate
+se_crude    <- sqrt(theta_crude * (1 - theta_crude) / N) # MC standard error (Lect. 2)
+ci_crude    <- theta_crude + c(-1, 1) * 1.96 * se_crude  # approximate 95% CI
+
+round(c(estimate = theta_crude, SE = se_crude,
+        lower_95 = ci_crude[1], upper_95 = ci_crude[2], exact = theta_exact), 5)
+```
+
+## Variance reduction for $\theta_{\text{normal}}$
+
+We compare four estimators with the **same budget** of $N = 10{,}000$ product
+draws, repeating each estimator $B = 200$ times and comparing the empirical
+variances (the framework of Lecture 4).
+
+* **Conditional MC.** Replace the indicator $X$ with its conditional expectation
+  $Z = E[X \mid J] = 1 - F_{\text{Pois}}(A_J; \mu_J)$. By the law of total variance,
+  $\text{Var}(Z) \leq \text{Var}(X)$.
+* **Stratified sampling.** Products are split into strata by their **coverage
+  ratio** $A_j/\mu_j$ (units available divided by expected demand during the lead
+  time), plus one stratum for products with no demand. Draws are allocated in
+  proportion to stratum size, which removes the variance *between* strata.
+* **Stratified + conditional.** Both ideas combined.
+
+```{r strata}
+# Coverage ratio: how many lead times of demand the available stock covers.
+coverage <- ifelse(mu > 0, A / mu, NA)
+stratum  <- cut(coverage, breaks = c(-Inf, 0.5, 1, 1.5, 3, Inf), right = FALSE)
+stratum  <- addNA(stratum)                        # NA = products with no demand
+levels(stratum)[is.na(levels(stratum))] <- "no demand"
+
+W        <- as.numeric(table(stratum)) / n_p      # stratum weights W_h
+idx_by_h <- split(seq_len(n_p), stratum)          # products in each stratum
+
+knitr::kable(data.frame(stratum = levels(stratum),
+                         products = as.numeric(table(stratum)),
+                         weight = round(W, 3),
+                         mean_theta = round(tapply(theta_i, stratum, mean), 4)),
+             caption = "Strata by coverage ratio", booktabs = TRUE)
+```
+
+```{r vr-comparison}
+set.seed(325)
+N_vr <- 10000; B <- 200
+n_h  <- round(N_vr * W)                 # proportional allocation n_h = N * W_h
+
+one_run <- function() {
+  # Crude and conditional MC share the same product draws
+  J <- sample.int(n_p, N_vr, replace = TRUE)
+  crude <- mean(rpois(N_vr, mu[J]) > A[J])
+  cond  <- mean(theta_i[J])
+  # Stratified versions: sample within each stratum, weight by W_h
+  strat <- strat_cond <- 0
+  for (h in seq_along(idx_by_h)) {
+    Jh <- idx_by_h[[h]][sample.int(length(idx_by_h[[h]]), n_h[h], replace = TRUE)]
+    strat      <- strat      + W[h] * mean(rpois(n_h[h], mu[Jh]) > A[Jh])
+    strat_cond <- strat_cond + W[h] * mean(theta_i[Jh])
+  }
+  c(Crude = crude, Conditional = cond, Stratified = strat,
+    `Stratified + Conditional` = strat_cond)
+}
+
+vr_runs <- t(replicate(B, one_run()))    # B x 4 matrix of estimates
+vr_var  <- apply(vr_runs, 2, var)
+
+vr_table <- data.frame(
+  Method       = colnames(vr_runs),
+  Mean         = round(colMeans(vr_runs), 5),
+  SE           = signif(sqrt(vr_var), 3),
+  VRF          = round(vr_var["Crude"] / vr_var, 2),
+  SE_reduction = paste0(round(100 * (1 - sqrt(vr_var / vr_var["Crude"])), 1), "%"))
+knitr::kable(vr_table, row.names = FALSE, booktabs = TRUE,
+             caption = "Variance reduction at equal budget (N = 10,000, B = 200)")
+```
+
+Conditional MC alone helps little, because most of the variance comes from
+differences **between** products (some are almost certain to run out, others
+almost never), not from the demand randomness inside a product. Stratifying by
+coverage removes exactly that between-product variance, and combining both
+methods gives a VRF of about `r round(vr_var["Crude"] / vr_var["Stratified + Conditional"])`:
+crude MC would need roughly that many times more draws for the same precision.
+
+## Normal versus crisis: portfolio stockout share, VaR and ES
+
+For each scenario $r = 1, \dots, R$ we draw the common shocks $(M_r, G_r)$, then
+compute the share of products that run out. Given the shocks, each product's
+stockout probability has a closed form (Negative Binomial tail), so the expected
+share is computed exactly by **conditional MC**; with
+`r format(n_p, big.mark = ",")` products, the realised share is virtually equal to
+it. In the normal scenario, products are independent and we simulate demand for
+every product directly.
+
+```{r normal-portfolio}
+set.seed(325)
+R_normal <- 1000
+# Normal scenario: one full portfolio draw per scenario (crude simulation)
+share_normal <- replicate(R_normal, mean(rpois(n_p, mu) > A))
+```
+
+```{r crisis-portfolio}
+set.seed(325)
+R <- 5000
+
+# Share of products out of stock, given the common shocks (M, G).
+# D | M, G ~ NegBin(size = k, mean = mu * M * G)  (Gamma–Poisson composition)
+crisis_share <- function(M, G, par) {
+  mean(1 - pnbinom(A, size = par$k, mu = mu * M * G))
+}
+
+run_crisis <- function(R, par) {
+  sh <- draw_shocks(R, par)
+  vapply(seq_len(R), function(r) crisis_share(sh$M[r], sh$G[r], par), numeric(1))
+}
+
+share_crisis <- run_crisis(R, crisis)
+```
+
+```{r risk-measures}
+# VaR = 95% quantile; ES = average of the shares at or beyond the VaR
+var_es <- function(s, p = 0.95) {
+  v <- unname(quantile(s, p))
+  c(VaR = v, ES = mean(s[s >= v]))
+}
+
+# Bootstrap the crisis scenarios to measure the precision of VaR and ES
+set.seed(325)
+boot <- t(replicate(500, var_es(sample(share_crisis, replace = TRUE))))
+
+risk <- rbind(
+  Normal = c(theta = mean(share_normal), SE = sd(share_normal) / sqrt(R_normal),
+             var_es(share_normal)),
+  Crisis = c(theta = mean(share_crisis), SE = sd(share_crisis) / sqrt(R),
+             var_es(share_crisis)))
+knitr::kable(signif(risk, 4), booktabs = TRUE,
+             caption = "Portfolio stockout share: estimate, MC SE, 95% VaR and ES")
+```
+
+```{r loss-plot, fig.cap="Distribution of the portfolio stockout share in 5,000 crisis scenarios, with the normal-scenario level for comparison."}
+hist(share_crisis, breaks = 50, col = "grey80", border = "white", freq = FALSE,
+     xlim = range(c(share_crisis, share_normal)),
+     xlab = "Share of products out of stock", main = "Normal vs crisis")
+abline(v = mean(share_normal), col = "steelblue", lwd = 2)
+abline(v = risk["Crisis", c("VaR", "ES")], col = c("darkorange", "red"),
+       lwd = 2, lty = 2)
+legend("topright", bty = "n", cex = 0.8, lwd = 2, lty = c(1, 2, 2),
+       col = c("steelblue", "darkorange", "red"),
+       legend = c("Normal level", "Crisis VaR 95%", "Crisis ES 95%"))
+```
+
+In the normal scenario the products are independent, so their stockouts average
+out: the share barely moves between scenarios and the VaR is almost equal to the
+mean (`r round(100*risk["Normal","VaR"], 1)`% versus
+`r round(100*risk["Normal","theta"], 1)`%). In the crisis, the common shocks hit
+every product together and diversification disappears: the expected share rises
+to `r round(100*risk["Crisis","theta"], 1)`%, and in the worst 5% of scenarios
+about `r round(100*risk["Crisis","ES"], 1)`% of products run out.
+
+## Sensitivity to the crisis assumptions
+
+```{r sensitivity}
+set.seed(325)
+scenarios <- list(
+  Mild     = modifyList(crisis, list(delay_mean = 0.25, g_mean = 1.05)),
+  Moderate = crisis,
+  Severe   = modifyList(crisis, list(delay_mean = 1.50, g_mean = 1.40)))
+
+sens <- t(sapply(scenarios, function(par) {
+  s <- run_crisis(2000, par)
+  c(mean_delay = par$delay_mean, demand_shock = par$g_mean,
+    theta = mean(s), var_es(s))
+}))
+knitr::kable(round(sens, 3), booktabs = TRUE,
+             caption = "Crisis results by severity level (2,000 scenarios each)")
+```
+
+The direction of the conclusion does not depend on the exact assumptions: risk
+rises steadily with the severity of the shock, and even a mild crisis raises the
+expected stockout share above the normal level, partly because of the extra demand
+volatility.
+
+## Rare event: a well-stocked product and importance sampling
+
+We take a product whose available stock is about twice its expected lead-time
+demand, so that a stockout is very unlikely in normal times.
+
+```{r rare-product}
+rare_id <- which(clean$sku == 1197760)
+A_r  <- A[rare_id]; mu_r <- mu[rare_id]
+theta_rare_exact <- 1 - ppois(A_r, mu_r)
+c(available = A_r, expected_demand = round(mu_r, 2),
+  lead_time = L[rare_id], exact_theta = signif(theta_rare_exact, 4))
+```
+
+**Crude MC** samples from $p = \text{Poisson}(\mu)$ and almost never sees a
+stockout. **Importance sampling** draws from a proposal centred on the stockout
+threshold, $q = \text{Poisson}(A)$, and corrects with the weight
+$w(D) = p(D)/q(D)$ (Lecture 3):
+
+$$
+\hat\theta_{IS} = \frac1N\sum_{i=1}^N \mathbf{1}(D_i > A)\,\frac{p(D_i)}{q(D_i)},
+\qquad D_i \sim q.
+$$
+
+Both distributions take all non-negative integer values, so $q > 0$ wherever $p > 0$,
+and $q$ has heavier mass in the important region (the upper tail).
+
+```{r importance-sampling}
+set.seed(325)
+N_rare <- 100000
+
+# Crude Monte Carlo
+D_crude    <- rpois(N_rare, mu_r)
+X_crude    <- as.numeric(D_crude > A_r)
+hits_crude <- sum(X_crude)
+
+# Importance sampling with proposal q = Poisson(A)
+mu_q <- A_r
+D_is <- rpois(N_rare, mu_q)
+w    <- dpois(D_is, mu_r) / dpois(D_is, mu_q)   # likelihood ratio p/q
+Y_is <- (D_is > A_r) * w                       # weighted indicator
+
+theta_is <- mean(Y_is)
+se_is    <- sd(Y_is) / sqrt(N_rare)
+
+# Theoretical variance of one crude draw: theta(1 - theta)
+vrf_is <- (theta_rare_exact * (1 - theta_rare_exact)) / var(Y_is)
+
+rare_table <- data.frame(
+  Method   = c("Crude MC", "Importance sampling", "Exact"),
+  Estimate = format(signif(c(mean(X_crude), theta_is, theta_rare_exact), 4),
+                    scientific = TRUE),
+  SE       = c(format(signif(c(sd(X_crude) / sqrt(N_rare), se_is), 3),
+                      scientific = TRUE), "-"),
+  Stockouts_observed = c(hits_crude, sum(D_is > A_r), NA))
+knitr::kable(rare_table, booktabs = TRUE,
+             caption = "Rare-event estimation, well-stocked product (N = 100,000)")
+```
+
+Crude MC observed `r hits_crude` stockout(s) in `r format(N_rare, big.mark=",")`
+draws, so its estimate is unreliable, while importance sampling places about half
+of its draws in the stockout region and estimates the probability with a small
+relative error. The variance reduction factor is about
+`r format(signif(vrf_is, 2), big.mark = ",")`: crude MC would need that many
+times more draws to reach the same precision.
+
+**The same product in a crisis.** Using conditional MC over the crisis shocks:
+
+```{r rare-crisis}
+set.seed(325)
+sh <- draw_shocks(20000, crisis)
+p_rare_crisis <- 1 - pnbinom(A_r, size = crisis$k, mu = mu_r * sh$M * sh$G)
+theta_rare_crisis <- mean(p_rare_crisis)
+c(estimate = round(theta_rare_crisis, 4),
+  SE = signif(sd(p_rare_crisis) / sqrt(length(p_rare_crisis)), 3))
+```
+
+A product with a one-in-`r format(round(1/theta_rare_exact, -3), big.mark = ",")`
+chance of running out in normal times has about a
+`r round(100*theta_rare_crisis)`% chance in the moderate crisis. Stock levels that
+are comfortable in normal times offer little protection when lead times and
+demand shift together.
+
+# Statistical Analysis and Validation
+
+## Summary of the estimates
+
+```{r summary-table}
+summary_tab <- data.frame(
+  Quantity = c("theta normal (crude MC)", "theta normal (strat. + cond.)",
+               "theta normal (exact)", "theta crisis", "Crisis VaR 95%",
+               "Crisis ES 95%", "theta rare, normal (IS)", "theta rare, crisis"),
+  Estimate = sapply(c(theta_crude, mean(vr_runs[, 4]), theta_exact,
+                      risk["Crisis", "theta"], risk["Crisis", "VaR"],
+                      risk["Crisis", "ES"], theta_is, theta_rare_crisis),
+                    function(v) format(signif(v, 4))),
+  MC_SE = sapply(c(se_crude, sqrt(vr_var[4]), NA, risk["Crisis", "SE"],
+                   sd(boot[, "VaR"]), sd(boot[, "ES"]),
+                   se_is, sd(p_rare_crisis) / sqrt(length(p_rare_crisis))),
+                 function(v) if (is.na(v)) "-" else format(signif(v, 3))))
+knitr::kable(summary_tab, booktabs = TRUE,
+             caption = "Final estimates and Monte Carlo standard errors")
+```
+
+## Convergence diagnostics
+
+**Running estimate.** The crude estimate of $\theta_{\text{normal}}$ settles
+around the exact value as $N$ grows, and its 95% band narrows.
+
+```{r running-mean, fig.cap="Running crude MC estimate with a 95% confidence band; dashed line = exact value."}
+n_seq   <- seq_len(N)
+run_est <- cumsum(X) / n_seq
+run_se  <- sqrt(run_est * (1 - run_est) / n_seq)
+keep    <- n_seq >= 100                     # skip the very noisy first draws
+
+plot(n_seq[keep], run_est[keep], type = "l", log = "x", ylim = c(0.08, 0.18),
+     xlab = "Number of simulations N (log scale)", ylab = "Running estimate",
+     main = "Convergence of the crude estimator")
+lines(n_seq[keep], (run_est + 1.96 * run_se)[keep], col = "grey50", lty = 3)
+lines(n_seq[keep], (run_est - 1.96 * run_se)[keep], col = "grey50", lty = 3)
+abline(h = theta_exact, col = "red", lty = 2)
+```
+
+**Error rate $O(N^{-1/2})$.** Repeating the crude estimator 100 times for each
+sample size, the empirical standard error falls with slope close to $-1/2$ on a
+log–log scale, as predicted by theory (Lecture 3).
+
+```{r se-rate, fig.cap="Empirical standard error versus N on a log–log scale."}
+set.seed(325)
+N_grid <- c(500, 1000, 2000, 5000, 10000, 20000)
+emp_se <- sapply(N_grid, function(n) {
+  sd(replicate(100, { J <- sample.int(n_p, n, TRUE); mean(rpois(n, mu[J]) > A[J]) }))
+})
+slope <- coef(lm(log(emp_se) ~ log(N_grid)))[2]
+
+plot(N_grid, emp_se, log = "xy", pch = 19, xlab = "N", ylab = "Empirical SE",
+     main = paste0("Slope = ", round(slope, 3), " (theory: -0.5)"))
+lines(N_grid, emp_se[1] * sqrt(N_grid[1] / N_grid), col = "red", lty = 2)
+```
+
+**Repeated runs (different seeds).** The `r B` repeated estimates from the
+variance reduction study are centred on the exact value, and their spread is close
+to the theoretical standard error $\sqrt{\theta(1-\theta)/N}$.
+
+```{r repeated-runs, fig.cap="200 independent crude estimates (N = 10,000) with the theoretical normal curve."}
+hist(vr_runs[, "Crude"], breaks = 25, freq = FALSE, col = "grey85", border = "white",
+     xlab = "Estimate of theta",
+     main = "Sampling distribution of the crude estimator")
+curve(dnorm(x, theta_exact, sqrt(theta_exact * (1 - theta_exact) / N_vr)),
+      add = TRUE, col = "red", lwd = 2)
+c(empirical_SD = sd(vr_runs[, "Crude"]),
+  theoretical_SE = sqrt(theta_exact * (1 - theta_exact) / N_vr))
+```
+
+**Stability of the crisis risk measures.** VaR and ES are quantile-based, so their
+precision is checked with a bootstrap of the `r format(R, big.mark=",")` scenarios
+and with the running VaR estimate.
+
+```{r crisis-convergence, fig.cap="Running 95% VaR of the crisis stockout share."}
+# Bootstrap standard errors (the 500 resamples were drawn in Section 4.3)
+round(c(VaR = risk["Crisis", "VaR"], VaR_bootSE = sd(boot[, "VaR"]),
+        ES = risk["Crisis", "ES"], ES_bootSE = sd(boot[, "ES"])), 4)
+
+r_seq   <- seq(200, R, by = 100)
+run_var <- sapply(r_seq, function(r) quantile(share_crisis[1:r], 0.95))
+plot(r_seq, run_var, type = "l", xlab = "Number of crisis scenarios R",
+     ylab = "Running VaR 95%", main = "Convergence of the crisis VaR")
+abline(h = risk["Crisis", "VaR"], col = "red", lty = 2)
+```
+
+## Validation against the exact value
+
+```{r validation-exact}
+z_score <- (theta_crude - theta_exact) / se_crude
+round(c(crude = theta_crude, exact = theta_exact, z = z_score), 5)
+
+# Is the exact value inside the 95% confidence interval?
+theta_exact >= ci_crude[1] & theta_exact <= ci_crude[2]
+```
+
+The exact value lies inside the 95% confidence interval of the crude estimate,
+which confirms that the simulation is correctly implemented.
+
+## Validation against observed backorders
+
+The data record whether each product actually went on backorder. This label is
+not used to build the model, so it provides an independent check.
+
+```{r validation-observed}
+y <- clean$went_on_backorder == "Yes"
+
+# Average simulated probability for products that did / did not go on backorder
+by_outcome <- tapply(theta_i, ifelse(y, "Went on backorder", "No backorder"), mean)
+
+# AUC: probability that a random backordered product gets a higher risk score
+# than a random non-backordered product (0.5 = no skill, 1 = perfect)
+r   <- rank(theta_i)
+auc <- (sum(r[y]) - sum(y) * (sum(y) + 1) / 2) / (sum(y) * sum(!y))
+
+round(c(by_outcome, observed_rate = mean(y), model_rate = theta_exact, AUC = auc), 3)
+```
+
+```{r calibration-plot, fig.cap="Observed backorder rate by decile of model risk."}
+decile <- cut(rank(theta_i, ties.method = "first"), 10, labels = FALSE)
+calib  <- data.frame(predicted = tapply(theta_i, decile, mean),
+                     observed  = tapply(y, decile, mean))
+plot(calib$predicted, calib$observed, pch = 19, xlim = c(0, 1), ylim = c(0, 1),
+     xlab = "Mean simulated stockout probability", ylab = "Observed backorder rate",
+     main = "Calibration by risk decile")
+abline(0, 1, lty = 2, col = "grey40")
+```
+
+Products that really went on backorder received a much higher simulated risk
+(`r round(by_outcome["Went on backorder"], 2)` on average) than the others
+(`r round(by_outcome["No backorder"], 2)`), and the AUC of
+`r round(auc, 2)` shows good ability to rank products by risk, although the model
+uses only stock, sales and lead time. The model predicts a lower overall rate
+(`r round(100*theta_exact, 1)`%) than the observed `r round(100*mean(y), 1)`%.
+The calibration plot shows the model is **too confident at both ends**: products
+it considers safe (probability close to 0) still went on backorder about
+`r round(100*mean(calib$observed[calib$predicted < 0.001]))`% of the time, while in
+the highest-risk decile it predicts `r round(100*calib$predicted[10])`% and
+`r round(100*calib$observed[10])`% were observed. Likely reasons: the label and our
+lead-time window are not the same time horizon, products with no recent sales are
+given zero demand, Poisson demand understates real volatility, and the model
+ignores supplier reliability. The underestimation for "safe" products is itself
+evidence that the normal Poisson model is optimistic, which supports the
+stress-testing approach.
+
+# Interpretation and Business Recommendations
+
+## Key findings
+
+1. **Normal conditions.** About `r round(100*theta_exact, 1)`% of products are
+   expected to run out before replenishment arrives.
+2. **Crisis conditions.** The expected stockout share rises to
+   `r round(100*risk["Crisis","theta"], 1)`%, and the worst 5% of scenarios average
+   `r round(100*risk["Crisis","ES"], 1)`%. A crisis hurts mainly because it hits
+   **all products at once**: the diversification that keeps the normal share
+   stable disappears.
+3. **"Safe" products are not safe in a crisis.** The well-stocked product moves
+   from a roughly one-in-`r format(round(1/theta_rare_exact, -3), big.mark = ",")`
+   risk to about `r round(100*theta_rare_crisis)`%.
+
+## From results to decisions
+
+To turn the simulation into actions, we use each product's simulated stockout
+probability $\theta_i$ to answer practical questions: which products need
+attention, how much stock would fix the risk, and where that stock could come
+from. The data contain no prices, so all quantities are in **units**.
+
+```{r recommendations}
+# Products whose available quantity is already negative: customers are waiting
+already_short <- sum(A < 0)
+
+# Concentration of risk: share of expected stockouts caused by the riskiest products
+ord       <- order(theta_i, decreasing = TRUE)
+cum_share <- cumsum(theta_i[ord]) / sum(theta_i)
+top10     <- cum_share[round(0.10 * n_p)]      # riskiest 10% of products
+top15     <- cum_share[round(0.15 * n_p)]      # riskiest 15% of products
+
+# Stock needed to reach 95% availability (P(no stockout) >= 0.95) in normal times
+target_95  <- qpois(0.95, mu)                  # units needed for 95% availability
+extra      <- pmax(target_95 - A, 0)           # missing units per product
+at_risk    <- theta_i > 0.05                   # products below the 95% target
+extra_need <- sum(extra[at_risk])
+total_pos  <- sum(pmax(A, 0))                  # current stock (positive part)
+
+# Stock that could be redeployed
+excess     <- ifelse(!is.na(coverage) & coverage > 3, A - 3 * mu, 0)  # beyond 3 lead times
+dead       <- mu == 0 & A > 0                  # no sales in 9 months but holding stock
+
+# Lead-time lever: stockout rate if all lead times were 25% shorter / longer
+theta_lt_down <- mean(1 - ppois(A, mu * 0.75))
+theta_lt_up   <- mean(1 - ppois(A, mu * 1.25))
+theta_long_lt <- mean(theta_i[L > 12])         # products with lead time > 12 weeks
+
+# Rough cost of full crisis protection: 95% availability at the average crisis shock
+set.seed(325)
+sh_avg      <- draw_shocks(20000, crisis)
+crisis_fact <- mean(sh_avg$M * sh_avg$G)
+extra_cris  <- sum(pmax(qnbinom(0.95, size = crisis$k, mu = mu * crisis_fact) - A, 0))
+
+reco <- data.frame(
+  Indicator = c("Products already short (available < 0)",
+                "Share of expected stockouts from riskiest 10% / 15%",
+                "Products below 95% availability",
+                "Extra units to reach 95% (share of current stock)",
+                "Median extra units per at-risk product",
+                "Units held beyond 3 lead times of demand",
+                "Products with no sales in 9 months, units held",
+                "Stockout rate if lead times -25% / +25%",
+                "Stockout rate, lead time > 12 weeks",
+                "Extra units for 95% availability in a crisis (approx.)"),
+  Value = c(format(already_short, big.mark = ","),
+            paste0(round(100 * top10), "% / ", round(100 * top15), "%"),
+            format(sum(at_risk), big.mark = ","),
+            paste0(format(extra_need, big.mark = ","), " (",
+                   round(100 * extra_need / total_pos, 1), "%)"),
+            format(median(extra[at_risk])),
+            format(round(sum(excess)), big.mark = ","),
+            paste0(format(sum(dead), big.mark = ","), " products, ",
+                   format(sum(A[dead]), big.mark = ","), " units (",
+                   round(100 * sum(A[dead]) / total_pos, 1), "% of stock)"),
+            paste0(round(100 * theta_lt_down, 1), "% / ", round(100 * theta_lt_up, 1),
+                   "% (now ", round(100 * theta_exact, 1), "%)"),
+            paste0(round(100 * theta_long_lt, 1), "%"),
+            paste0(format(round(extra_cris, -5), big.mark = ","), " (",
+                   round(100 * extra_cris / total_pos), "% of stock)")))
+knitr::kable(reco, booktabs = TRUE,
+             caption = "Decision indicators derived from the simulation")
+```
+
+## Recommendations
+
+1. **Act now on the products that are already short.** For
+   `r format(already_short, big.mark = ",")` products, stock plus incoming
+   deliveries is already below zero, meaning customers are waiting. Their
+   replenishment orders should be expedited immediately.
+2. **Manage a short watchlist instead of the whole catalogue.** The riskiest 10%
+   of products account for `r round(100*top10)`% of expected stockouts, and the
+   riskiest 15% for `r round(100*top15)`%. Reviewing about
+   `r format(round(0.15*n_p, -2), big.mark = ",")` products each week covers
+   almost all of the risk.
+3. **Fixing normal-time risk is cheap.** Bringing all
+   `r format(sum(at_risk), big.mark = ",")` at-risk products to 95% availability
+   requires about `r format(round(extra_need, -3), big.mark = ",")` extra units,
+   only `r round(100*extra_need/total_pos, 1)`% of current stock, with a median
+   of `r median(extra[at_risk])` units per product.
+4. **Fund it by redeploying stock rather than buying more.** Products holding more
+   than three lead times of demand carry about
+   `r format(round(sum(excess), -5), big.mark = ",")` surplus units, roughly
+   `r round(sum(excess)/extra_need)` times what the at-risk products need, and
+   `r format(sum(dead), big.mark = ",")` products with no sales in nine months hold
+   `r round(100*sum(A[dead])/total_pos, 1)`% of all stock. Reorders for these
+   products should be paused and dead stock cleared, with the budget redirected to
+   the watchlist.
+5. **Use supplier lead time as a lever and as an early warning.** Shortening lead
+   times by 25% would cut the stockout rate from `r round(100*theta_exact, 1)`% to
+   `r round(100*theta_lt_down, 1)`%; a 25% lengthening would raise it to
+   `r round(100*theta_lt_up, 1)`%. Products with lead times above 12 weeks run out
+   `r round(100*theta_long_lt)`% of the time, so the slowest suppliers are the
+   first to renegotiate. A 25% rise in observed delivery times should trigger a
+   re-run of the model.
+6. **In a crisis, protect priorities rather than everything.** Holding 95%
+   availability for every product under the average crisis would need roughly
+   `r round(100*extra_cris/total_pos)`% more stock, which is unrealistic. The
+   company should decide in advance which critical products receive priority and
+   arrange backup suppliers for them.
+
+# Limitations
+
+* **Sample composition.** The dataset over-represents backorders, so the
+  absolute rates do not describe the real population; the model structure and the
+  normal-versus-crisis comparison are the main results.
+* **Data cleaning.** Products without a lead time (lower backorder rate) and the
+  52-week spike were removed, which may slightly overstate risk.
+* **Units and horizon.** The lead-time unit is assumed to be weeks; the demand
+  rate is a 9-month average and ignores trends and seasonality.
+* **Model assumptions.** Poisson demand within a product cannot be tested with
+  snapshot data; the crisis parameters are scenario assumptions, which is why a
+  sensitivity analysis is reported. Pending orders placed during the lead time and
+  supplier reliability are not modelled.
+* **No prices.** Recommendation quantities are in units, not money; the crisis
+  protection estimate uses the average crisis shock and is only indicative.
+* **Monte Carlo error vs model error.** More simulations reduce Monte Carlo error,
+  which is small here, but they cannot fix model error (Lecture 2).
+
+# Conclusion
+
+We formulated stockout risk as the expectation of an indicator, generated
+demand and lead times with the course's random-variate methods, and estimated the
+risk by Monte Carlo. The simulation was validated against an exact benchmark and
+against observed backorders. Stratified sampling combined with conditional Monte
+Carlo cut the variance by a factor of about
+`r round(vr_var["Crude"] / vr_var["Stratified + Conditional"])`, and importance
+sampling made a one-in-a-hundred-thousand event estimable. The crisis model shows
+that common shocks turn a stable, diversified stockout rate into a fat-tailed risk.
+
+# References
+
+* Aloui, R. (2025–2026). *BA 325 – Business Simulation*, Lectures 2–5 (Random
+  number generators; Monte Carlo integration; Variance reduction techniques;
+  Queueing systems; MCMC). Tunis Business School.
+* Sheth, K. *Backorder Prediction Dataset*, Kaggle (CC0), sample of the Kaggle
+  competition data *Predict Product Backorders*.
+* R Core Team. *R: A Language and Environment for Statistical Computing*.
+  R Foundation for Statistical Computing, Vienna.
+
+```{r session, include=FALSE}
+sessionInfo()
+```

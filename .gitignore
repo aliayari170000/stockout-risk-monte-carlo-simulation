@@ -1,0 +1,8 @@
+.Rhistory
+.RData
+.Rproj.user/
+*.knit.md
+*.log
+*.tex
+report/*_files/
+Rplots.pdf

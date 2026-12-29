@@ -99,7 +99,7 @@ The full report runs in about 1 to 3 minutes. All results use `set.seed(325)` an
 
 ## Team
 
-Hiba Chaabouni, Ghada Ben Amira, Mayssa Hammemi, Islem Ayeb, Ali Ayari
+Hiba Chaabouni, Ghada Ben Amira, Mayssa Hammemi, Islem Ayeb, Ali Ayari.
 
 ## Data source
 
